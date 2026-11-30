@@ -83,6 +83,7 @@ jobs:
           name: build-${{ matrix.arch }}
           path: dist/${{ needs.version.outputs.version }}/*
           if-no-files-found: error
+          retention-days: 1
 
   release:
     name: Draft GitHub release
@@ -100,13 +101,6 @@ jobs:
           pattern: build-*
           merge-multiple: true
           path: dist/${{ needs.version.outputs.version }}
-
-      - name: Upload combined artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: candle-tray-${{ needs.version.outputs.version }}
-          path: dist/${{ needs.version.outputs.version }}/*
-          if-no-files-found: error
 
       - name: Create draft GitHub release
         shell: pwsh
