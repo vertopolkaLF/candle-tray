@@ -157,10 +157,7 @@ impl Action {
                 matches!(m.backend, crate::monitors::BrightnessBackend::Ddc { .. })
                     || !m.inputs.is_empty()
             }
-            Control::Power => {
-                m.supports_ddc_power
-                    || matches!(m.backend, crate::monitors::BrightnessBackend::Ddc { .. })
-            }
+            Control::Power => m.can_set_ddc_power(),
             Control::Vcp(code) => {
                 m.vcp_codes.contains(&code)
                     || row.settings.feature_codes().contains(&code)

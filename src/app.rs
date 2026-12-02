@@ -41,13 +41,15 @@ pub struct AppModel {
     automatic: crate::automation::ControlState,
     lid_closed: bool,
     restoring: bool,
-    pending_power_profile: Option<usize>,
+    pending_power_change: bool,
     session_refresh_pending: bool,
     /// Wall-clock time of the last suspend notice; a missed resume notice
     /// must not hold automation forever.
     suspended_at: Option<std::time::SystemTime>,
     /// The schedule entry applied last and when it fired (Unix seconds).
     schedule_applied: Option<(usize, i64)>,
+    /// A power profile superseded the last schedule occurrence.
+    schedule_overridden_by_power: bool,
     /// A schedule change fading in.
     fade: Option<Fade>,
     /// The app trigger in effect and the levels from before it, restored
@@ -90,6 +92,17 @@ struct LevelFields {
     brightness: bool,
     sdr: bool,
     contrast: bool,
+}
+
+impl From<crate::monitors::Level> for LevelFields {
+    fn from(level: crate::monitors::Level) -> Self {
+        use crate::monitors::Level;
+        Self {
+            brightness: level == Level::Brightness,
+            sdr: level == Level::Sdr,
+            contrast: level == Level::Contrast,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -184,10 +197,11 @@ impl AppModel {
             automatic,
             lid_closed: false,
             restoring: false,
-            pending_power_profile: None,
+            pending_power_change: false,
             session_refresh_pending: false,
             suspended_at: None,
             schedule_applied: None,
+            schedule_overridden_by_power: false,
             fade: None,
             app_trigger: None,
             on_battery: None,
@@ -205,6 +219,13 @@ impl AppModel {
     pub fn handle_monitor_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Inventory(_) => return,
+            Event::LevelWritten {
+                level,
+                issued,
+                monitor,
+            } => {
+                self.apply_level_reply(level, issued, monitor);
+            }
             Event::ActionApplied {
                 control,
                 issued,
@@ -282,18 +303,19 @@ impl AppModel {
                 }
                 // An app trigger seen before the displays were known applies
                 // now, before the schedule (which waits while it holds).
-                if first && let Some(exe) = self.foreground.clone() {
-                    self.on_foreground(&exe, cx);
+                if first && self.apply_foreground_transition() {
+                    self.save();
                 }
                 if recovery && !first && !self.automatic.blocked(&self.settings) {
                     self.reconcile_active_trigger(cx);
-                    if !self.automatic.manual {
-                        self.schedule_applied = None;
-                    }
+                    self.invalidate_schedule_on_recovery();
                 }
                 // The schedule applies at startup and catches up after sleep.
                 if self.run_schedule(false) {
                     self.save();
+                }
+                if first {
+                    self.apply_pending_power_profile();
                 }
                 if recovery && !self.automatic.blocked(&self.settings) {
                     self.check_idle();
@@ -312,7 +334,7 @@ impl AppModel {
                     .get_mut(&monitor.id)
                     .map(|edits| edits.protection(LevelFields::default(), None))
                     .unwrap_or_default();
-                self.update_monitor(monitor, protected);
+                self.update_monitor(monitor, protected, false);
             }
         }
         cx.notify();
@@ -375,15 +397,42 @@ impl AppModel {
             }),
             _ => None,
         };
-        self.update_monitor(monitor, protected);
+        self.update_monitor(monitor, protected, false);
         osd
     }
 
-    fn update_monitor(&mut self, monitor: Monitor, protected: LevelFields) {
+    fn apply_level_reply(
+        &mut self,
+        level: crate::monitors::Level,
+        issued: Instant,
+        monitor: Monitor,
+    ) {
+        let protected = self
+            .local_edits
+            .entry(monitor.id.clone())
+            .or_default()
+            .protection(level.into(), Some(issued));
+        self.update_monitor(
+            monitor,
+            protected,
+            level == crate::monitors::Level::Brightness,
+        );
+    }
+
+    fn update_monitor(
+        &mut self,
+        monitor: Monitor,
+        protected: LevelFields,
+        confirmed_brightness: bool,
+    ) {
         if let Some(slot) = self.monitors.iter_mut().find(|m| m.id == monitor.id) {
             let (brightness, sdr, contrast) = (slot.brightness, slot.sdr, slot.contrast);
             *slot = monitor;
-            if protected.brightness || slot.brightness.is_none() {
+            if protected.brightness
+                || (!confirmed_brightness
+                    && slot.brightness.is_none()
+                    && slot.backend != crate::monitors::BrightnessBackend::Unsupported)
+            {
                 slot.brightness = brightness.or(slot.brightness);
             }
             if protected.sdr && slot.sdr.is_some() {
@@ -496,15 +545,10 @@ impl AppModel {
                 }
             })
             .collect();
-        let order = &self.settings.order;
-        rows.sort_by_key(|row| {
-            (
-                order
-                    .iter()
-                    .position(|id| *id == row.monitor.id)
-                    .unwrap_or(usize::MAX),
-                row.monitor.num,
-            )
+        rows.sort_by(|left, right| {
+            self.settings
+                .monitor_order_key(&left.monitor)
+                .cmp(&self.settings.monitor_order_key(&right.monitor))
         });
         rows
     }
@@ -633,21 +677,14 @@ impl AppModel {
         for action in actions {
             let planned = (|| -> anyhow::Result<Vec<_>> {
                 action.validate()?;
-                let rows = self.rows();
-                let entries = rows
-                    .iter()
-                    .map(|r| (r.monitor.id.as_str(), r.name.as_str()))
-                    .collect::<Vec<_>>();
-                action
-                    .selector
-                    .resolve(&entries)?
+                self.resolve_action_rows(&action.selector)?
                     .into_iter()
-                    .filter_map(|i| match action.plan(&rows[i]) {
-                        Ok(Some(write)) => Some(Ok((rows[i].monitor.id.clone(), write))),
+                    .filter_map(|row| match action.plan(&row) {
+                        Ok(Some(write)) => Some(Ok((row.monitor.id, write))),
                         Ok(None) => {
                             crate::logger::info(format!(
                                 "Action skipped: unavailable or unsupported control on {}",
-                                rows[i].monitor.id
+                                row.monitor.id
                             ));
                             None
                         }
@@ -669,6 +706,39 @@ impl AppModel {
             self.service.send(Command::Execute(writes, Instant::now()));
         }
         cx.notify();
+    }
+
+    fn resolve_action_rows(
+        &self,
+        selector: &crate::cli::Selector,
+    ) -> anyhow::Result<Vec<MonitorRow>> {
+        let rows = if matches!(selector, crate::cli::Selector::Position(_)) {
+            // The standalone inventory cannot see the tray's lid state.
+            // Reserve the panel's position while it is suppressed by the lid.
+            self.all_rows()
+                .into_iter()
+                .filter(|row| !row.settings.hidden)
+                .collect()
+        } else {
+            self.rows()
+        };
+        let entries = rows
+            .iter()
+            .map(|r| (r.monitor.id.as_str(), r.name.as_str()))
+            .collect::<Vec<_>>();
+        selector
+            .resolve(&entries)?
+            .into_iter()
+            .map(|index| {
+                let row = &rows[index];
+                anyhow::ensure!(
+                    self.display_selected(&row.monitor.id),
+                    "display {} is hidden while the lid is closed",
+                    row.name
+                );
+                Ok(row.clone())
+            })
+            .collect()
     }
 
     /// Set one display from its slider value (0..=100, normalized).
@@ -709,6 +779,7 @@ impl AppModel {
         }
         let slider = slider.min(100);
         let entry = self.settings.monitor(id);
+        let issued = Instant::now();
         let Some(monitor) = self.monitors.iter_mut().find(|m| m.id == id) else {
             return;
         };
@@ -717,22 +788,24 @@ impl AppModel {
             .as_mut()
             .filter(|_| entry.sdr_primary || monitor.brightness.is_none())
         {
-            self.local_edits.entry(id.to_owned()).or_default().sdr = Some(Instant::now());
+            self.local_edits.entry(id.to_owned()).or_default().sdr = Some(issued);
             sdr.percent = slider;
             self.service.send(Command::SetSdr {
                 id: id.to_owned(),
                 percent: slider,
+                issued,
             });
         } else {
             self.local_edits
                 .entry(id.to_owned())
                 .or_default()
-                .brightness = Some(Instant::now());
+                .brightness = Some(issued);
             let hardware = entry.to_hardware(slider);
             monitor.brightness = Some(hardware);
             self.service.send(Command::SetBrightness {
                 id: id.to_owned(),
                 percent: hardware,
+                issued,
             });
         }
     }
@@ -844,42 +917,22 @@ impl AppModel {
         log(format!(
             "Turn off displays ({mode:?}, DDC power mode {power_off})"
         ));
-        let service = Arc::clone(&self.service);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TURN_OFF_DELAY).await;
-            if matches!(
-                mode,
-                crate::settings::TurnOffSetting::Ddc | crate::settings::TurnOffSetting::Both
-            ) {
-                let _ = this.update(cx, |model, cx| {
-                    let mut actions = vec![crate::actions::Action {
-                        selector: crate::cli::Selector::All,
-                        control: crate::actions::Control::Power,
-                        operation: crate::actions::Operation::Set(if power_off == 5 {
-                            5
-                        } else {
-                            4
-                        }),
-                    }];
-                    if power_off == 6 {
-                        let mut off = actions[0].clone();
-                        off.operation = crate::actions::Operation::Set(5);
-                        actions.push(off);
-                    }
-                    model.execute_actions(&actions, cx)
+            let _ = this.update(cx, |model, cx| {
+                let targets = model
+                    .rows()
+                    .into_iter()
+                    .filter(|row| !row.monitor.unresponsive && row.monitor.can_set_ddc_power())
+                    .map(|row| row.monitor.id)
+                    .collect();
+                model.service.send(Command::TurnOff {
+                    mode: mode.into(),
+                    ddc_power_off: power_off,
+                    targets,
                 });
-            }
-            if mode == crate::settings::TurnOffSetting::Both {
-                cx.background_executor()
-                    .timer(Duration::from_millis(333))
-                    .await;
-            }
-            if matches!(
-                mode,
-                crate::settings::TurnOffSetting::Windows | crate::settings::TurnOffSetting::Both
-            ) {
-                service.send(Command::TurnOff(crate::monitors::TurnOffMode::Windows));
-            }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -936,10 +989,12 @@ impl AppModel {
         if let Some(monitor) = self.monitors.iter_mut().find(|m| m.id == id) {
             monitor.contrast = Some(percent);
         }
-        self.local_edits.entry(id.to_owned()).or_default().contrast = Some(Instant::now());
+        let issued = Instant::now();
+        self.local_edits.entry(id.to_owned()).or_default().contrast = Some(issued);
         self.service.send(Command::SetContrast {
             id: id.to_owned(),
             percent,
+            issued,
         });
     }
 
@@ -1392,9 +1447,7 @@ impl AppModel {
             if !closed && !self.automatic.blocked(&self.settings) {
                 self.restoring = true;
                 self.reconcile_active_trigger(cx);
-                if !self.automatic.manual {
-                    self.schedule_applied = None;
-                }
+                self.invalidate_schedule_on_recovery();
                 self.run_schedule(false);
                 self.apply_adaptive();
                 self.restoring = false;
@@ -1417,26 +1470,22 @@ impl AppModel {
 
     fn reconcile_active_trigger(&mut self, cx: &mut Context<Self>) {
         let active = self.app_trigger.take();
-        let exe = self.foreground.clone().unwrap_or_default();
         // Retain the original baseline even across sleep and trigger edits.
         if let Some((_, mut levels)) = active {
             for (id, baseline) in self.remembered_levels() {
                 levels.entry(id).or_insert(baseline);
             }
-            if let Some(index) = self
-                .settings
-                .triggers
-                .iter()
-                .position(|t| t.matches_app(&exe))
+            if let Some((index, profile)) =
+                matching_app_trigger(&self.settings, self.foreground.as_deref())
             {
-                self.apply_automatic_profile(self.settings.triggers[index].profile);
-                self.automatic.manual = false;
+                self.apply_automatic_profile(profile);
                 self.app_trigger = Some((index, levels));
             } else {
                 self.restore_levels(&levels);
             }
-        } else if !self.automatic.manual {
-            self.on_foreground(&exe, cx);
+        } else if !self.automatic.manual && self.apply_foreground_transition() {
+            self.save();
+            cx.notify();
         }
     }
 
@@ -1463,28 +1512,10 @@ impl AppModel {
                     self.service.send(Command::Apply(targets));
                 }
             }
-            if self.pending_power_profile.take().is_some() && self.app_trigger.is_none() {
-                let condition = if self.on_battery == Some(true) {
-                    crate::settings::TriggerCondition::OnBattery
-                } else {
-                    crate::settings::TriggerCondition::OnAc
-                };
-                if let Some(profile) = self
-                    .settings
-                    .triggers
-                    .iter()
-                    .find(|t| t.condition == condition)
-                    .map(|t| t.profile)
-                {
-                    self.apply_automatic_profile(profile);
-                    self.automatic.manual = false;
-                }
-            }
             self.reconcile_active_trigger(cx);
-            if !self.automatic.manual {
-                self.schedule_applied = None;
-            }
+            self.invalidate_schedule_on_recovery();
             self.run_schedule(false);
+            self.apply_pending_power_profile();
             self.apply_adaptive();
             self.restoring = false;
             self.session_refresh_pending = true;
@@ -1653,75 +1684,69 @@ impl AppModel {
         self.app_trigger = None;
     }
 
-    /// Another app came to the foreground (`exe` like `game.exe`).
-    pub fn on_foreground(&mut self, exe: &str, cx: &mut Context<Self>) {
-        if self.foreground.as_deref() != Some(exe) {
-            log(format!("Foreground app: {exe}"));
+    /// The foreground executable changed or the user returned to the desktop.
+    pub fn on_foreground(&mut self, exe: Option<String>, cx: &mut Context<Self>) {
+        if self.foreground == exe {
+            return;
         }
-        self.foreground = Some(exe.to_owned());
+        self.foreground = exe;
+        if self.apply_foreground_transition() {
+            self.save();
+            cx.notify();
+        }
+    }
+
+    fn apply_foreground_transition(&mut self) -> bool {
         // Applied with the first snapshot, once the displays are known.
         if !self.loaded || self.automatic.blocked(&self.settings) {
-            return;
+            return false;
         }
-        let matched = self
-            .settings
-            .triggers
-            .iter()
-            .position(|trigger| trigger.matches_app(exe));
+        let matched = matching_app_trigger(&self.settings, self.foreground.as_deref());
         let active = self.app_trigger.as_ref().map(|(index, _)| *index);
-        if matched == active {
-            return;
+        if matched.map(|(index, _)| index) == active {
+            return false;
         }
         // Leaving a triggering app (for another one or none) restores the
         // levels from before the first trigger.
         self.freeze_fade();
         let before = self.app_trigger.take().map(|(_, levels)| levels);
         match matched {
-            Some(index) => {
+            Some((index, profile)) => {
                 let levels = before.unwrap_or_else(|| self.remembered_levels());
-                let profile = self.settings.triggers[index].profile;
-                crate::logger::info(format!("Trigger: {exe} applies profile {profile}"));
+                log(format!(
+                    "Foreground trigger {index} applies profile {profile}"
+                ));
                 self.apply_automatic_profile(profile);
-                self.automatic.manual = false;
                 self.app_trigger = Some((index, levels));
             }
             None => {
                 if let Some(levels) = before {
-                    crate::logger::info(format!("Trigger: {exe} restores levels"));
+                    log("Foreground trigger ended; restoring levels");
                     self.restore_levels(&levels);
                     self.apply_adaptive();
-                    self.save();
-                    cx.notify();
                 }
             }
         }
-        self.save();
-        cx.notify();
+        true
     }
 
     /// Triggers were edited: keep, move or end the app trigger in effect.
-    fn triggers_changed(&mut self, before: &Settings, cx: &mut Context<Self>) {
-        if self.automatic.blocked(&self.settings) {
-            return;
-        }
-        let exe = self.foreground.clone().unwrap_or_default();
-        let Some((index, levels)) = self.app_trigger.take() else {
-            // A new trigger for the app in front applies right away.
-            self.on_foreground(&exe, cx);
+    fn triggers_changed(&mut self, before: &Settings) {
+        let exe = self.foreground.as_deref();
+        let previous = matching_app_trigger(before, exe);
+        let current = matching_app_trigger(&self.settings, exe);
+        let previous_levels = previous.map(|(_, profile)| &before.profiles[profile].levels);
+        let current_levels = current.map(|(_, profile)| &self.settings.profiles[profile].levels);
+        let levels_changed = previous_levels != current_levels;
+        let Some((_, levels)) = self.app_trigger.take() else {
+            if levels_changed {
+                self.apply_foreground_transition();
+            }
             return;
         };
-        let old_profile = before.triggers.get(index).map(|trigger| trigger.profile);
-        match self
-            .settings
-            .triggers
-            .iter()
-            .position(|trigger| trigger.matches_app(&exe))
-        {
-            Some(matched) => {
-                let profile = self.settings.triggers[matched].profile;
-                if Some(profile) != old_profile
-                    || before.profiles.get(profile) != self.settings.profiles.get(profile)
-                {
+        match current {
+            Some((matched, profile)) => {
+                if levels_changed {
                     self.apply_automatic_profile(profile);
                 }
                 self.app_trigger = Some((matched, levels));
@@ -1784,9 +1809,6 @@ impl AppModel {
             if on_battery { "battery" } else { "mains" }
         ));
         if self.apply_power_source(on_battery) {
-            if let Some(exe) = self.foreground.clone() {
-                self.on_foreground(&exe, cx);
-            }
             cx.notify();
         }
     }
@@ -1800,6 +1822,19 @@ impl AppModel {
         {
             return false;
         }
+        self.pending_power_change = true;
+        self.apply_pending_power_profile()
+    }
+
+    fn apply_pending_power_profile(&mut self) -> bool {
+        if !self.loaded || self.automatic.blocked(&self.settings) || !self.pending_power_change {
+            return false;
+        }
+        self.pending_power_change = false;
+        if self.app_trigger.is_some() {
+            return false;
+        }
+        let on_battery = self.on_battery == Some(true);
         let wanted = if on_battery {
             crate::settings::TriggerCondition::OnBattery
         } else {
@@ -1809,20 +1844,18 @@ impl AppModel {
             .settings
             .triggers
             .iter()
-            .find(|trigger| trigger.condition == wanted)
+            .find(|trigger| {
+                trigger.condition == wanted && trigger.profile < self.settings.profiles.len()
+            })
             .map(|trigger| trigger.profile)
         {
             crate::logger::info(format!(
                 "Trigger: power source (battery: {on_battery}) applies profile {profile}"
             ));
-            if self.automatic.blocked(&self.settings) {
-                self.pending_power_profile = Some(profile);
-            } else if self.app_trigger.is_none() {
-                self.apply_automatic_profile(profile);
-                self.automatic.manual = false;
-                self.save();
-                return true;
-            }
+            self.apply_automatic_profile(profile);
+            self.schedule_overridden_by_power = true;
+            self.save();
+            return true;
         }
         false
     }
@@ -1892,7 +1925,8 @@ impl AppModel {
             return;
         };
         if let Some(sdr) = monitor.sdr.as_mut() {
-            self.local_edits.entry(id.to_owned()).or_default().sdr = Some(Instant::now());
+            let issued = Instant::now();
+            self.local_edits.entry(id.to_owned()).or_default().sdr = Some(issued);
             sdr.percent = value.min(100);
             self.settings
                 .monitors
@@ -1902,6 +1936,7 @@ impl AppModel {
             self.service.send(Command::SetSdr {
                 id: id.to_owned(),
                 percent: value.min(100),
+                issued,
             });
         }
     }
@@ -1955,8 +1990,15 @@ impl AppModel {
         let target = schedule.entries[index].target;
         crate::logger::info(format!("Schedule: applying entry {index} ({target:?})"));
         self.schedule_applied = Some(key);
+        self.schedule_overridden_by_power = false;
         self.apply_schedule_target(target, fade);
         true
+    }
+
+    fn invalidate_schedule_on_recovery(&mut self) {
+        if !self.automatic.manual && !self.schedule_overridden_by_power {
+            self.schedule_applied = None;
+        }
     }
 
     fn apply_schedule_target(&mut self, target: ScheduleTarget, fade: Duration) {
@@ -2098,37 +2140,14 @@ impl AppModel {
         if became_visible {
             self.restoring = true;
             self.reconcile_active_trigger(cx);
-            if !self.automatic.manual {
-                self.schedule_applied = None;
-            }
+            self.invalidate_schedule_on_recovery();
             self.run_schedule(false);
             self.apply_adaptive();
             self.restoring = false;
         }
-        let (now, then) = (&self.settings.schedule, &before.schedule);
-        if now != then {
-            let stop = !now.enabled || now.entries.is_empty();
-            // The entry in effect was edited or removed: apply what is in
-            // effect now, even if it fired at the same moment.
-            let edited = self
-                .schedule_applied
-                .is_some_and(|(index, _)| then.entries.get(index) != now.entries.get(index));
-            // Nothing computable is in effect any more (e.g. a sun entry
-            // lost its location): a fade toward the old target must stop.
-            let none_active =
-                crate::schedule::active(&now.entries, &chrono::Local::now(), now.location())
-                    .is_none();
-            if stop || none_active {
-                self.freeze_fade();
-                self.schedule_applied = None;
-            }
-            if edited {
-                self.schedule_applied = Some((usize::MAX, 0));
-            }
-            self.run_schedule(true);
-        }
+        self.schedule_changed(before);
         if self.settings.triggers != before.triggers || self.settings.profiles != before.profiles {
-            self.triggers_changed(before, cx);
+            self.triggers_changed(before);
         }
         if self.settings.adaptive != before.adaptive {
             self.adaptive_changed(before.adaptive);
@@ -2139,6 +2158,39 @@ impl AppModel {
             }
             self.check_idle();
         }
+    }
+
+    fn schedule_changed(&mut self, before: &Settings) {
+        let (now, then) = (&self.settings.schedule, &before.schedule);
+        let edited = self.schedule_applied.is_some_and(|(index, _)| {
+            let old = then.entries.get(index);
+            let new = now.entries.get(index);
+            old != new
+                || match new.map(|entry| entry.target) {
+                    Some(ScheduleTarget::Profile { index }) => {
+                        before.profiles.get(index).map(|p| &p.levels)
+                            != self.settings.profiles.get(index).map(|p| &p.levels)
+                    }
+                    _ => false,
+                }
+        });
+        if now == then && !edited {
+            return;
+        }
+        if !now.enabled
+            || crate::schedule::active(&now.entries, &chrono::Local::now(), now.location())
+                .is_none()
+        {
+            // No entry can take over from the old fade.
+            self.freeze_fade();
+            self.schedule_applied = None;
+            return;
+        }
+        if edited {
+            // Keep fade semantics while forcing the current occurrence to reapply.
+            self.schedule_applied = Some((usize::MAX, 0));
+        }
+        self.run_schedule(true);
     }
 
     fn adaptive_changed(&mut self, before: crate::settings::AdaptiveBrightness) {
@@ -2269,6 +2321,18 @@ impl AppModel {
 /// on, its normalized hardware brightness otherwise.
 fn log(message: impl AsRef<str>) {
     crate::logger::info(format!("[app] {}", message.as_ref()));
+}
+
+fn matching_app_trigger(settings: &Settings, exe: Option<&str>) -> Option<(usize, usize)> {
+    let exe = exe?;
+    settings
+        .triggers
+        .iter()
+        .enumerate()
+        .find_map(|(index, trigger)| {
+            (trigger.profile < settings.profiles.len() && trigger.matches_app(exe))
+                .then_some((index, trigger.profile))
+        })
 }
 
 fn log_restore(reason: &SnapshotReason, targets: &[crate::monitors::LevelTarget]) {
@@ -2403,6 +2467,187 @@ pub fn restore_targets(
 mod tests {
     use super::*;
     use crate::monitors::{BrightnessBackend, MonitorKind, SdrLevel};
+
+    fn profile_at(level: u8) -> Profile {
+        Profile {
+            levels: BTreeMap::from([(
+                "a".into(),
+                ProfileLevels {
+                    brightness: Some(level),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn returning_to_the_desktop_restores_pre_trigger_levels() {
+        let (mut model, _) = model();
+        model.apply_level("a", 65);
+        model.settings.profiles.push(profile_at(25));
+        model
+            .settings
+            .triggers
+            .push(crate::settings::ProfileTrigger {
+                condition: crate::settings::TriggerCondition::App {
+                    exe: "game.exe".into(),
+                },
+                profile: 0,
+            });
+        model.foreground = Some("game.exe".into());
+        assert!(model.apply_foreground_transition());
+        assert_eq!(model.slider_of("a"), Some(25));
+        model.foreground = None;
+        assert!(model.apply_foreground_transition());
+        assert_eq!(model.slider_of("a"), Some(65));
+        assert!(model.app_trigger.is_none());
+    }
+
+    #[test]
+    fn profile_metadata_does_not_override_manual_brightness_in_the_matching_app() {
+        let (mut model, _) = model();
+        model.settings.profiles.push(profile_at(25));
+        model
+            .settings
+            .triggers
+            .push(crate::settings::ProfileTrigger {
+                condition: crate::settings::TriggerCondition::App {
+                    exe: "game.exe".into(),
+                },
+                profile: 0,
+            });
+        model.foreground = Some("game.exe".into());
+        assert!(model.apply_foreground_transition());
+        model.interrupt_automation();
+        model.apply_level("a", 65);
+        let before = model.settings.clone();
+        model.settings.profiles[0].name = "Renamed".into();
+        model.triggers_changed(&before);
+        assert_eq!(model.slider_of("a"), Some(65));
+        assert!(model.automatic.manual && model.app_trigger.is_none());
+    }
+
+    #[test]
+    fn editing_the_active_scheduled_profiles_levels_applies_them() {
+        let (mut model, _) = model();
+        model.settings.profiles.push(profile_at(25));
+        model.settings.schedule.enabled = true;
+        model.settings.schedule.fade_seconds = 0;
+        model
+            .settings
+            .schedule
+            .entries
+            .push(crate::settings::ScheduleEntry {
+                target: ScheduleTarget::Profile { index: 0 },
+                ..Default::default()
+            });
+        assert!(model.run_schedule(false));
+        let before = model.settings.clone();
+        model.settings.profiles[0] = profile_at(72);
+        model.schedule_changed(&before);
+        assert_eq!(model.slider_of("a"), Some(72));
+
+        let before = model.settings.clone();
+        model.settings.schedule.entries.clear();
+        model.schedule_changed(&before);
+        assert!(model.schedule_applied.is_none());
+    }
+
+    #[test]
+    fn power_switch_before_initial_monitor_probe_is_deferred() {
+        let (mut model, receiver) = model();
+        model.loaded = false;
+        model.settings.profiles.push(profile_at(25));
+        model
+            .settings
+            .triggers
+            .push(crate::settings::ProfileTrigger {
+                condition: crate::settings::TriggerCondition::OnBattery,
+                profile: 0,
+            });
+        assert!(!model.apply_power_source(false));
+        assert!(!model.apply_power_source(true));
+        assert!(receiver.try_recv().is_err());
+        model.loaded = true;
+        assert!(model.apply_pending_power_profile());
+        assert_eq!(model.slider_of("a"), Some(25));
+        assert!(!model.apply_pending_power_profile());
+    }
+
+    #[test]
+    fn recovery_does_not_reapply_the_schedule_occurrence_superseded_by_power() {
+        let (mut model, _) = model();
+        model.settings.profiles.push(profile_at(25));
+        model
+            .settings
+            .triggers
+            .push(crate::settings::ProfileTrigger {
+                condition: crate::settings::TriggerCondition::OnBattery,
+                profile: 0,
+            });
+        model.settings.schedule.enabled = true;
+        model
+            .settings
+            .schedule
+            .entries
+            .push(crate::settings::ScheduleEntry {
+                target: ScheduleTarget::Level { level: 70 },
+                ..Default::default()
+            });
+        assert!(model.run_schedule(false));
+        assert!(!model.apply_power_source(false));
+        model.settings.pause_when_locked = true;
+        model.automatic.locked = true;
+        assert!(!model.apply_power_source(true));
+        model.automatic.locked = false;
+        assert!(model.apply_pending_power_profile());
+        model.invalidate_schedule_on_recovery();
+        assert!(!model.run_schedule(false));
+        assert_eq!(model.slider_of("a"), Some(25));
+
+        // The next occurrence can take ownership normally.
+        let (index, timestamp) = model.schedule_applied.unwrap();
+        model.schedule_applied = Some((index, timestamp - 86_400));
+        assert!(model.run_schedule(false));
+        assert_eq!(model.slider_of("a"), Some(70));
+    }
+
+    #[test]
+    fn slider_reply_restores_confirmed_level_without_overwriting_a_newer_edit() {
+        use crate::monitors::Level;
+        let (mut model, _) = model();
+        let mut confirmed = model.monitors[0].clone();
+        confirmed.brightness = Some(50);
+        let issued = Instant::now();
+        let newer = issued + Duration::from_millis(1);
+        model.monitors[0].brightness = Some(90);
+        model.local_edits.entry("a".into()).or_default().brightness = Some(newer);
+
+        model.apply_level_reply(Level::Brightness, issued, confirmed.clone());
+        assert_eq!(model.monitors[0].brightness, Some(90));
+        model.apply_level_reply(Level::Brightness, newer, confirmed);
+        assert_eq!(model.monitors[0].brightness, Some(50));
+        assert_eq!(model.local_edits["a"].brightness, None);
+    }
+
+    #[test]
+    fn position_keeps_its_inventory_number_with_the_lid_closed() {
+        use crate::cli::Selector;
+        let (mut model, _) = model();
+        model.settings.hide_closed_lid = true;
+        model.monitors[0].kind = MonitorKind::Internal;
+        model.settings.order = vec!["a".into(), "b".into()];
+        model.lid_closed = true;
+        assert!(model.resolve_action_rows(&Selector::Position(1)).is_err());
+        assert_eq!(
+            model.resolve_action_rows(&Selector::Position(2)).unwrap()[0]
+                .monitor
+                .id,
+            "b"
+        );
+        assert_eq!(model.resolve_action_rows(&Selector::All).unwrap().len(), 1);
+    }
 
     #[test]
     fn action_acknowledgements_merge_independent_levels_and_reject_stale_same_level() {
@@ -2685,10 +2930,11 @@ mod tests {
             automatic: Default::default(),
             lid_closed: false,
             restoring: false,
-            pending_power_profile: None,
+            pending_power_change: false,
             session_refresh_pending: false,
             suspended_at: None,
             schedule_applied: None,
+            schedule_overridden_by_power: false,
             fade: None,
             app_trigger: None,
             ambient_lux: None,
@@ -2829,7 +3075,7 @@ mod tests {
         assert!(
             receiver
                 .try_iter()
-                .any(|c| matches!(c, Command::SetBrightness { id, percent: 35 } if id == "a"))
+                .any(|c| matches!(c, Command::SetBrightness { id, percent: 35, .. } if id == "a"))
         );
     }
 

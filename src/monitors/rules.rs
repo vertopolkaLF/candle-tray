@@ -21,7 +21,7 @@ pub(super) fn brightness_codes(model: &str) -> Vec<u8> {
     {
         codes.push(code);
     }
-    for code in [0x10, 0x13, 0x6b, 0x12] {
+    for code in [0x10, 0x13, 0x6b] {
         if !codes.contains(&code) {
             codes.push(code);
         }
@@ -183,8 +183,8 @@ mod tests {
     }
     #[test]
     fn rules_precede_fallbacks() {
-        assert_eq!(brightness_codes("FUS087C"), vec![0x6b, 0x10, 0x13, 0x12]);
-        assert_eq!(brightness_codes("unknown"), vec![0x10, 0x13, 0x6b, 0x12]);
+        assert_eq!(brightness_codes("FUS087C"), vec![0x6b, 0x10, 0x13]);
+        assert_eq!(brightness_codes("unknown"), vec![0x10, 0x13, 0x6b]);
     }
     #[test]
     fn sdr_roundtrip() {

@@ -686,6 +686,20 @@ impl Settings {
         self.monitors.get(id).cloned().unwrap_or_default()
     }
 
+    pub(crate) fn monitor_order_key<'a>(
+        &self,
+        monitor: &'a crate::monitors::Monitor,
+    ) -> (usize, u32, &'a str) {
+        (
+            self.order
+                .iter()
+                .position(|id| id == &monitor.id)
+                .unwrap_or(usize::MAX),
+            monitor.num,
+            &monitor.id,
+        )
+    }
+
     /// Every shortcut slot: one per profile, then the fixed actions.
     pub fn hotkeys(&self) -> Vec<(Action, Option<Hotkey>)> {
         let mut hotkeys: Vec<_> = self

@@ -15,7 +15,9 @@ use gpui::AppContext;
 
 fn run() -> Result<()> {
     let path = Settings::default_path()?;
-    logger::attach(&path)?;
+    if let Err(error) = logger::attach(&path) {
+        logger::error(format!("could not attach application log: {error:#}"));
+    }
     let command = candle_tray::cli::parse(
         std::env::args_os()
             .skip(1)
@@ -38,7 +40,9 @@ fn run() -> Result<()> {
     let Some(instance) = single_instance::acquire(command.as_ref())? else {
         return Ok(());
     };
-    logger::initialize(&path)?;
+    if let Err(error) = logger::initialize(&path) {
+        logger::error(format!("could not initialize application log: {error:#}"));
+    }
     // Queue the initial command before installing the hook, preserving order
     // when second launches arrive during startup.
     if let Some(command) = command {

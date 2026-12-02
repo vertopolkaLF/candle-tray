@@ -42,10 +42,7 @@ pub enum PopupCommand {
     TrayScroll(i32),
     /// First eligible foreground application, then changes of executable path.
     /// Fullscreen is a snapshot at that change, not a window resize event.
-    Foreground {
-        exe: String,
-        fullscreen: bool,
-    },
+    Foreground(Option<String>),
     /// Initial known battery/AC state, then changes (machines with no battery are silent).
     PowerSource {
         on_battery: bool,

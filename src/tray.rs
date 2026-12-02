@@ -158,12 +158,7 @@ pub fn run(on_refresh: impl Fn(), on_exit: impl FnOnce()) -> Result<()> {
     exempt_from_throttling();
     // Registered from this thread so WM_HOTKEY reaches its message pump.
     let mut hotkeys = crate::hotkey::Registration::default();
-    // Profile triggers only; the tray keeps working without them.
-    let mut watchers = crate::foreground::Registration::new()
-        .map_err(|error| {
-            crate::logger::error(format!("could not watch the foreground app: {error:#}"))
-        })
-        .ok();
+    let mut watchers = crate::foreground::Registration::start();
     let mut session = crate::session::Watcher::new()
         .map_err(|error| {
             crate::logger::error(format!("could not watch session state: {error:#}"));
@@ -195,9 +190,7 @@ pub fn run(on_refresh: impl Fn(), on_exit: impl FnOnce()) -> Result<()> {
                 }
             }
         }
-        if let Some(watchers) = &mut watchers {
-            watchers.poll();
-        }
+        watchers.poll();
 
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
             match event {

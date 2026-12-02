@@ -9,10 +9,11 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveDateTime};
 
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 const MAX_ARCHIVED_LOGS: usize = 10;
+const ARCHIVE_TIMESTAMP_FORMAT: &str = "%Y-%m-%d_%H-%M-%S";
 
 /// Attach a short-lived CLI client to the existing log without rotating or
 /// truncating the running application's session.
@@ -80,7 +81,7 @@ fn rotate_log(path: &Path) -> Result<()> {
 
 fn next_archive_path(path: &Path, now: DateTime<Local>) -> Result<PathBuf> {
     let directory = path.parent().context("log path has no parent")?;
-    let timestamp = now.format("%Y-%m-%d_%H-%M-%S");
+    let timestamp = now.format(ARCHIVE_TIMESTAMP_FORMAT);
     let mut suffix = 0usize;
     loop {
         let name = if suffix == 0 {
@@ -102,19 +103,40 @@ fn prune_archived_logs(path: &Path) -> Result<()> {
         .with_context(|| format!("list {}", directory.display()))?
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter(|entry| is_archive_name(&entry.file_name().to_string_lossy()))
+        .filter_map(|entry| {
+            let key = archive_key(entry.file_name().to_str()?)?;
+            Some((key, entry))
+        })
         .collect::<Vec<_>>();
-    archives.sort_by_key(|entry| entry.file_name());
+    archives.sort_by_key(|(key, _)| *key);
     let excess = archives.len().saturating_sub(MAX_ARCHIVED_LOGS);
-    for archive in archives.into_iter().take(excess) {
+    for (_, archive) in archives.into_iter().take(excess) {
         fs::remove_file(archive.path())
             .with_context(|| format!("remove old log archive {}", archive.path().display()))?;
     }
     Ok(())
 }
 
-fn is_archive_name(name: &str) -> bool {
-    name.ends_with("-log.txt") && name.len() >= "0000-00-00_00-00-00-log.txt".len()
+fn archive_key(name: &str) -> Option<(NaiveDateTime, usize)> {
+    let stem = name.strip_suffix("-log.txt")?;
+    let (stamp, suffix) = stem.split_at_checked(19)?;
+    let date = NaiveDateTime::parse_from_str(stamp, ARCHIVE_TIMESTAMP_FORMAT).ok()?;
+    if date.format(ARCHIVE_TIMESTAMP_FORMAT).to_string() != stamp {
+        return None;
+    }
+    let counter = if suffix.is_empty() {
+        0
+    } else {
+        let suffix = suffix.strip_prefix('-')?;
+        if suffix.is_empty()
+            || suffix.starts_with('0')
+            || !suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        suffix.parse().ok()?
+    };
+    Some((date, counter))
 }
 
 pub fn path() -> Option<&'static Path> {
@@ -238,7 +260,7 @@ mod tests {
         let archives = fs::read_dir(log.parent().unwrap())
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|entry| is_archive_name(&entry.file_name().to_string_lossy()))
+            .filter(|entry| archive_key(&entry.file_name().to_string_lossy()).is_some())
             .count();
         assert_eq!(archives, 1);
     }
@@ -266,14 +288,17 @@ mod tests {
             )
             .unwrap();
         }
+        let unrelated = directory.path().join("0000-user-diagnostics-log.txt");
+        fs::write(&unrelated, "keep me").unwrap();
 
         rotate_log(&log).unwrap();
 
         assert!(!log.exists());
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep me");
         let archives = fs::read_dir(directory.path())
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|entry| is_archive_name(&entry.file_name().to_string_lossy()))
+            .filter(|entry| archive_key(&entry.file_name().to_string_lossy()).is_some())
             .count();
         assert_eq!(archives, MAX_ARCHIVED_LOGS);
     }

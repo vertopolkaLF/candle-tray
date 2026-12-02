@@ -319,8 +319,8 @@ fn handle_command(
         PopupCommand::TrayScroll(notches) => {
             let _ = model.update(cx, |model, cx| model.scroll_all(notches, cx));
         }
-        PopupCommand::Foreground { exe, .. } => {
-            let _ = model.update(cx, |model, cx| model.on_foreground(&exe, cx));
+        PopupCommand::Foreground(exe) => {
+            let _ = model.update(cx, |model, cx| model.on_foreground(exe, cx));
         }
         PopupCommand::PowerSource { on_battery } => {
             let _ = model.update(cx, |model, cx| model.on_power_source(on_battery, cx));

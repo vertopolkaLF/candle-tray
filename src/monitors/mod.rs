@@ -152,6 +152,12 @@ pub struct Monitor {
     pub unresponsive: bool,
 }
 
+impl Monitor {
+    pub(crate) fn can_set_ddc_power(&self) -> bool {
+        self.supports_ddc_power || matches!(self.backend, BrightnessBackend::Ddc { .. })
+    }
+}
+
 /// Name of a VCP 0x60 input source value (MCCS), such as "HDMI 1".
 pub fn input_label(value: u8) -> String {
     let name = match value {
@@ -196,6 +202,13 @@ pub enum TurnOffMode {
     Both,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Level {
+    Brightness,
+    Sdr,
+    Contrast,
+}
+
 #[derive(Clone, Debug)]
 pub enum Command {
     ConfigureFeatures {
@@ -218,6 +231,7 @@ pub enum Command {
     SetBrightness {
         id: MonitorId,
         percent: u8,
+        issued: std::time::Instant,
     },
     /// Prefer this brightness code and re-probe only this display. None clears
     /// the override. Preferences persist across display re-enumeration.
@@ -228,10 +242,12 @@ pub enum Command {
     SetSdr {
         id: MonitorId,
         percent: u8,
+        issued: std::time::Instant,
     },
     SetContrast {
         id: MonitorId,
         percent: u8,
+        issued: std::time::Instant,
     },
     /// Switch HDR on or off. The display then re-reports its SDR level.
     SetHdr {
@@ -246,7 +262,11 @@ pub enum Command {
     /// Write several levels at once (restore after startup/resume/display
     /// change). Same coalescing as the single setters.
     Apply(Vec<LevelTarget>),
-    TurnOff(TurnOffMode),
+    TurnOff {
+        mode: TurnOffMode,
+        ddc_power_off: u8,
+        targets: Vec<MonitorId>,
+    },
     /// Switch one display on or off through DDC/CI (VCP 0xD6). When every
     /// connected display is off, the next keyboard or mouse input switches
     /// them all back on.
@@ -287,6 +307,13 @@ pub enum SnapshotReason {
 pub enum Event {
     /// Inventory requested by [`Command::ReadInventory`].
     Inventory(Vec<Monitor>),
+    /// Hardware state after a slider write, including the last confirmed
+    /// value if the request failed.
+    LevelWritten {
+        level: Level,
+        issued: std::time::Instant,
+        monitor: Monitor,
+    },
     /// Successful ordered action. Remembered levels are normalized slider
     /// percentages; the monitor snapshot retains hardware percentages.
     ActionApplied {

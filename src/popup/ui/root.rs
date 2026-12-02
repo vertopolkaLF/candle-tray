@@ -6,26 +6,25 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    AnyElement, App, AvailableSpace, ClickEvent, Context, DragMoveEvent, Entity, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Point, Render,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    canvas, div, point, prelude::*, px, svg,
+    AnyElement, App, AvailableSpace, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Point,
+    Render, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window, canvas, div, point, prelude::*, px, svg,
 };
 
 use super::{
     assets::{icon_path, profile_glyph},
     fx::{self, Fx, Spring},
-    slider::{self, DragState, SliderSpec},
+    slider::{self, DragState, SliderFocus, SliderSpec},
     theme::{self, HslaExt, Palette},
 };
 use crate::app::{AppModel, MonitorRow};
-use crate::monitors::BrightnessBackend;
 use crate::settings::ProfileIcon;
 
 /// Fluent motion tokens used by Windows edge panels.
@@ -162,6 +161,8 @@ pub(crate) struct PopupRoot {
     content_height: Rc<Cell<f32>>,
     scroll_target: f32,
     drag: DragState,
+    focus: FocusHandle,
+    slider_focus: HashMap<String, SliderFocus>,
     capsule_origin: Point<gpui::Pixels>,
     capsule_size: (f32, f32),
     /// Profile whose glyph picker is open.
@@ -203,6 +204,8 @@ impl PopupRoot {
             content_height: Rc::new(Cell::new(0.0)),
             scroll_target: 0.0,
             drag: Rc::new(RefCell::new(None)),
+            focus: cx.focus_handle(),
+            slider_focus: HashMap::new(),
             capsule_origin: Point::default(),
             capsule_size: (0.0, 0.0),
             profile_menu: None,
@@ -308,6 +311,8 @@ impl PopupRoot {
             self.host.slide_frame = Some(Instant::now());
             self.host.last_region = None;
             self.hover.clear();
+            self.slider_focus.clear();
+            window.focus(&self.focus);
             self.scroll_target = 0.0;
             self.fx.snap(fx::key("scroll"), 0.0);
         }
@@ -889,6 +894,25 @@ impl Render for PopupRoot {
             .id("popup-root")
             .size_full()
             .relative()
+            .track_focus(&self.focus)
+            .tab_group()
+            .capture_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    let modifiers = event.keystroke.modifiers;
+                    if event.keystroke.key != "tab"
+                        || modifiers.number_of_modifiers() > u8::from(modifiers.shift)
+                    {
+                        return;
+                    }
+                    if modifiers.shift {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
+                    }
+                    this.reveal_focused_slider(window, capsule_y + page_top, body_viewport_h);
+                    cx.stop_propagation();
+                }),
+            )
             .font_weight(FontWeight::NORMAL)
             .font_family(palette.font_family.clone())
             .text_color(palette.text_primary)
@@ -900,6 +924,34 @@ impl Render for PopupRoot {
 }
 
 impl PopupRoot {
+    fn reveal_focused_slider(&mut self, window: &mut Window, viewport_top: f32, height: f32) {
+        let Some(bounds) = self
+            .slider_focus
+            .values()
+            .find(|focus| focus.handle.is_focused(window))
+            .and_then(|focus| focus.bounds.get())
+        else {
+            return;
+        };
+        let top = f32::from(bounds.top()) - viewport_top;
+        let bottom = f32::from(bounds.bottom()) - viewport_top;
+        let delta = if top < 0.0 {
+            top
+        } else {
+            (bottom - height).max(0.0)
+        };
+        if delta != 0.0 {
+            let max_scroll = (self.content_height.get() - height).max(0.0);
+            let scroll = self
+                .fx
+                .value(fx::key("scroll"), self.scroll_target, SCROLL_GLIDE)
+                .clamp(0.0, max_scroll);
+            self.scroll_target = (scroll + delta).clamp(0.0, max_scroll);
+            self.fx.snap(fx::key("scroll"), self.scroll_target);
+            window.refresh();
+        }
+    }
+
     /// The scrolling content, laid out as an independent root so only its
     /// width comes from the animated viewport (breaking the content ↔ shell
     /// height loop), measured for the capsule height.
@@ -1333,6 +1385,14 @@ impl PopupRoot {
         let hover_id = fx::key(("slider-hover", id.as_str()));
         let hovered = self.hovered(hover_id);
         let listener = self.hover_listener(hover_id, cx);
+        let focus = self
+            .slider_focus
+            .entry(id.clone())
+            .or_insert_with(|| SliderFocus {
+                handle: cx.focus_handle().tab_stop(true),
+                bounds: Rc::new(Cell::new(None)),
+            })
+            .clone();
         let spec = SliderSpec {
             id: id.into(),
             value,
@@ -1343,6 +1403,7 @@ impl PopupRoot {
             hovered,
             on_hover: Rc::new(move |hovered, window, cx| listener(&hovered, window, cx)),
             on_change,
+            focus,
         };
         let palette = self.palette.clone();
         let slider = slider::slider(spec, &mut self.fx);
@@ -1457,7 +1518,7 @@ impl PopupRoot {
                 cx,
             )
         });
-        let power = matches!(row.monitor.backend, BrightnessBackend::Ddc { .. }).then(|| {
+        let power = row.monitor.can_set_ddc_power().then(|| {
             let model = self.model.clone();
             let target = row.monitor.id.clone();
             self.header_button(

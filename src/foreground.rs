@@ -1,10 +1,7 @@
 //! Tray-thread foreground and power-source watchers for profile triggers.
 //!
-//! Foreground events carry the first eligible application's lowercase executable
-//! path, then only path changes. Fullscreen is sampled on those events; resizing
-//! a window or switching between windows of the same executable does not emit.
-//! Our process, taskbars and Explorer desktop surfaces are ignored without
-//! clearing the last application. Ordinary Explorer folder windows count normally.
+//! Foreground events report executable changes and explicit departures to the
+//! desktop. The app itself and transient tray surfaces preserve the last app.
 
 use std::{
     marker::PhantomData,
@@ -16,7 +13,7 @@ use std::{
 /// The guard is deliberately neither Send nor Sync. Only one may exist per thread.
 pub struct Registration {
     #[cfg(windows)]
-    hook: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
+    hook: Option<windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK>,
     #[cfg(windows)]
     last_exe: Option<String>,
     last_power: Option<bool>,
@@ -25,12 +22,18 @@ pub struct Registration {
 }
 
 impl Registration {
-    /// Installs the foreground hook. The first `poll` samples current foreground
-    /// and power, emitting initial known states so triggers have a baseline.
-    pub fn new() -> anyhow::Result<Self> {
+    /// Installs the foreground hook if available. Polling still tracks the
+    /// foreground app and power source when the hook cannot be registered.
+    pub fn start() -> Self {
         #[cfg(windows)]
-        let hook = native::install()?;
-        Ok(Self {
+        let hook = native::install()
+            .inspect_err(|error| {
+                crate::logger::error(format!(
+                    "foreground hook unavailable; using polling: {error:#}"
+                ))
+            })
+            .ok();
+        Self {
             #[cfg(windows)]
             hook,
             #[cfg(windows)]
@@ -38,7 +41,7 @@ impl Registration {
             last_power: None,
             next_power: Instant::now(),
             _thread: PhantomData,
-        })
+        }
     }
 
     /// Call after pumping tray messages. The hook only records the newest HWND
@@ -52,10 +55,11 @@ impl Registration {
             native::sample_foreground();
         }
         #[cfg(windows)]
-        if let Some((exe, fullscreen)) = native::take_foreground()
-            && changed(&mut self.last_exe, exe.clone())
+        if let Some(exe) = native::take_foreground()
+            && self.last_exe != exe
         {
-            crate::popup::send_command(crate::popup::PopupCommand::Foreground { exe, fullscreen });
+            self.last_exe = exe.clone();
+            crate::popup::send_command(crate::popup::PopupCommand::Foreground(exe));
         }
         if Instant::now() >= self.next_power {
             self.next_power = Instant::now() + Duration::from_secs(5);
@@ -71,7 +75,9 @@ impl Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         #[cfg(windows)]
-        native::uninstall(self.hook);
+        if let Some(hook) = self.hook {
+            native::uninstall(hook);
+        }
     }
 }
 
@@ -221,7 +227,9 @@ mod native {
         PENDING.set(unsafe { GetForegroundWindow() });
     }
 
-    pub(super) fn take_foreground() -> Option<(String, bool)> {
+    /// No sample for transient surfaces; a sample without an executable ends
+    /// the previous app's ownership.
+    pub(super) fn take_foreground() -> Option<Option<String>> {
         let hwnd = PENDING.replace(std::ptr::null_mut());
         if hwnd.is_null() || hwnd != unsafe { GetForegroundWindow() } {
             return None;
@@ -236,22 +244,16 @@ mod native {
         // Filter shell surfaces by class, never explorer.exe itself: folder
         // windows (CabinetWClass) are real application activations. This also
         // prevents a tray click from activating an Explorer profile.
-        if len > 0
-            && matches!(
-                String::from_utf16_lossy(&class[..len as usize]).as_str(),
-                "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "NotifyIconOverflowWindow"
-                    | "TopLevelWindowForOverflowXamlIsland"
-                    | "Progman"
-                    | "WorkerW"
-            )
-        {
-            return None;
+        if len > 0 {
+            match super::shell_surface(&String::from_utf16_lossy(&class[..len as usize])) {
+                Some(super::ShellSurface::Desktop) => return Some(None),
+                Some(super::ShellSurface::Tray) => return None,
+                None => {}
+            }
         }
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if process.is_null() {
-            return None;
+            return Some(None);
         }
         // Windows' maximum extended path fits in this stack buffer.
         let mut path = [0u16; 32768];
@@ -260,10 +262,10 @@ mod native {
             unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) };
         unsafe { CloseHandle(process) };
         if success == 0 {
-            return None;
+            return Some(None);
         }
         let exe = String::from_utf16_lossy(&path[..len as usize]).to_lowercase();
-        Some((exe, fullscreen(hwnd)))
+        Some(Some(exe))
     }
 
     pub(super) fn foreground_fullscreen() -> bool {
@@ -271,10 +273,7 @@ mod native {
         let mut class = [0u16; 64];
         let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
         if len > 0
-            && matches!(
-                String::from_utf16_lossy(&class[..len as usize]).as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            )
+            && super::shell_surface(&String::from_utf16_lossy(&class[..len as usize])).is_some()
         {
             return false;
         }
@@ -324,9 +323,40 @@ mod native {
     }
 }
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellSurface {
+    Desktop,
+    Tray,
+}
+
+#[cfg(any(windows, test))]
+fn shell_surface(class: &str) -> Option<ShellSurface> {
+    match class {
+        "Progman" | "WorkerW" => Some(ShellSurface::Desktop),
+        "Shell_TrayWnd"
+        | "Shell_SecondaryTrayWnd"
+        | "NotifyIconOverflowWindow"
+        | "TopLevelWindowForOverflowXamlIsland" => Some(ShellSurface::Tray),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_ends_an_app_while_tray_overlays_are_transient() {
+        assert_eq!(shell_surface("Progman"), Some(ShellSurface::Desktop));
+        assert_eq!(shell_surface("WorkerW"), Some(ShellSurface::Desktop));
+        assert_eq!(shell_surface("Shell_TrayWnd"), Some(ShellSurface::Tray));
+        assert_eq!(
+            shell_surface("NotifyIconOverflowWindow"),
+            Some(ShellSurface::Tray)
+        );
+        assert_eq!(shell_surface("CabinetWClass"), None);
+    }
 
     #[test]
     fn matches_paths_without_conflating_same_named_executables() {

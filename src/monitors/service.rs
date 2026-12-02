@@ -14,23 +14,31 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Level {
-    Brightness,
-    Sdr,
-    Contrast,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LevelWrite {
+    percent: u8,
+    issued: Option<Instant>,
 }
 /// Clock values are supplied by the coordinator, making coalescing deterministic.
 #[derive(Default)]
 struct Throttle {
-    pending: HashMap<Level, u8>,
+    pending: HashMap<Level, LevelWrite>,
     last: HashMap<Level, Duration>,
 }
 impl Throttle {
-    fn set(&mut self, target: Level, percent: u8) {
-        self.pending.insert(target, percent.min(100));
+    fn set(&mut self, target: Level, percent: u8, issued: Option<Instant>) {
+        // A restore can replace a queued slider write. The new write still
+        // needs to acknowledge the slider edit to clear its optimistic value.
+        let issued = issued.or_else(|| self.pending.get(&target).and_then(|write| write.issued));
+        self.pending.insert(
+            target,
+            LevelWrite {
+                percent: percent.min(100),
+                issued,
+            },
+        );
     }
-    fn take(&mut self, now: Duration, interval: Duration) -> Option<(Level, u8)> {
+    fn take(&mut self, now: Duration, interval: Duration) -> Option<(Level, LevelWrite)> {
         let target = [Level::Brightness, Level::Sdr, Level::Contrast]
             .into_iter()
             .filter(|t| {
@@ -52,10 +60,12 @@ enum Work {
     /// Re-read levels through the open handles, keeping the last known value
     /// of any read that fails.
     Read,
-    Write(Level, u8),
+    Write(Level, LevelWrite),
     /// VCP 0xD6: `true` = on (1), `false` = DPM off (4). DPM off keeps the
     /// monitor listening on DDC/CI, so it can be switched back on.
     Power(bool),
+    /// Global sleep arms wake-on-input for a display that was on.
+    Sleep(u8),
     /// Switch HDR on or off.
     Hdr(bool),
     /// VCP 0x60: switch to this input source.
@@ -67,6 +77,8 @@ struct Reply {
     operation: u64,
     monitor: Monitor,
     applied: Option<(Option<u8>, Option<u8>, Instant, crate::actions::Control)>,
+    level_written: Option<(Level, Instant)>,
+    slept: bool,
 }
 struct Request {
     operation: u64,
@@ -85,6 +97,7 @@ struct Slot {
     features: Option<Vec<u8>>,
     /// Requested DDC power state, not yet written.
     power: Option<bool>,
+    wake_on_input: Option<WakeOnInput>,
     /// Requested HDR state, not yet written.
     hdr: Option<bool>,
     /// Requested input source, not yet written.
@@ -94,6 +107,30 @@ struct Slot {
     awaiting_probe: bool,
     active: bool,
 }
+
+struct WakeOnInput {
+    tick: u32,
+    since: Instant,
+}
+
+impl WakeOnInput {
+    fn new(tick: u32, now: Instant) -> Self {
+        Self { tick, since: now }
+    }
+
+    fn ready(&mut self, tick: u32, now: Instant) -> bool {
+        if now.duration_since(self.since) < Duration::from_secs(1) {
+            self.tick = tick;
+            return false;
+        }
+        if tick == self.tick {
+            return false;
+        }
+        *self = Self::new(tick, now);
+        true
+    }
+}
+
 impl Slot {
     fn discard_pending(&mut self) {
         self.throttle.pending.clear();
@@ -112,6 +149,11 @@ impl Slot {
     }
 
     fn enqueue_action(&mut self, write: crate::actions::Write, issued: Instant) {
+        self.order_pending_writes();
+        self.ordered.push_back(Work::Action(write, issued));
+    }
+
+    fn order_pending_writes(&mut self) {
         // Drain earlier slider/control writes before the
         // sequence. Ordered actions themselves never coalesce.
         for level in [Level::Brightness, Level::Sdr, Level::Contrast] {
@@ -128,8 +170,6 @@ impl Slot {
         if let Some(value) = self.input.take() {
             self.ordered.push_back(Work::Input(value));
         }
-        let work = Work::Action(write, issued);
-        self.ordered.push_back(work);
     }
     fn reprobe(&mut self) {
         self.refresh = self.discovery.clone();
@@ -137,18 +177,22 @@ impl Slot {
         self.awaiting_probe = !self.monitor.unresponsive;
         self.capabilities = true;
     }
-    /// Nothing in flight and nothing waiting to be dispatched.
-    fn idle(&self) -> bool {
-        self.busy.is_none()
-            && self.throttle.pending.is_empty()
-            && self.ordered.is_empty()
-            && self.refresh.is_none()
-            && self.features.is_none()
-            && !self.capabilities
-            && self.power.is_none()
-            && self.hdr.is_none()
-            && self.input.is_none()
-            && !self.read
+    fn needs_fast_poll(&self) -> bool {
+        if self.busy.is_some() {
+            // Queued work cannot run until the driver returns. Keep waiting for
+            // its reply without polling at the active rate after a timeout.
+            return !self.monitor.unresponsive;
+        }
+        self.active
+            && (!self.throttle.pending.is_empty()
+                || !self.ordered.is_empty()
+                || self.refresh.is_some()
+                || self.features.is_some()
+                || self.capabilities
+                || self.power.is_some()
+                || self.hdr.is_some()
+                || self.input.is_some()
+                || self.read)
     }
     fn expire(&mut self, now: Instant) -> bool {
         if self
@@ -177,6 +221,41 @@ fn discard_pending_for(slots: &mut HashMap<MonitorId, Slot>, ids: &[MonitorId]) 
     for id in ids {
         if let Some(slot) = slots.get_mut(id) {
             slot.discard_pending();
+        }
+    }
+}
+
+fn wake_displays_on_input(
+    slots: &mut HashMap<MonitorId, Slot>,
+    all_off_since: &mut Option<WakeOnInput>,
+    tick: u32,
+    now: Instant,
+) {
+    // Preserve the safety net for per-display power commands that left no
+    // active screen. Global sleep also wakes its own targets in a mixed setup.
+    let all_off = slots
+        .values()
+        .filter(|slot| slot.active)
+        .all(|slot| slot.monitor.powered_off);
+    let wake_all = if all_off {
+        all_off_since
+            .get_or_insert_with(|| WakeOnInput::new(tick, now))
+            .ready(tick, now)
+    } else {
+        *all_off_since = None;
+        false
+    };
+    for slot in slots
+        .values_mut()
+        .filter(|slot| slot.active && slot.monitor.powered_off)
+    {
+        let wake_target = slot
+            .wake_on_input
+            .as_mut()
+            .is_some_and(|wake| wake.ready(tick, now));
+        if wake_all || wake_target {
+            log(format!("Input wakes {}", slot.monitor.id));
+            slot.power = Some(true);
         }
     }
 }
@@ -434,7 +513,12 @@ fn execute_action(
                     h.slider = None;
                 }
             }
-            if code == CONTRAST {
+            if code == CONTRAST
+                && !matches!(
+                    h.target.monitor.backend,
+                    BrightnessBackend::Ddc { vcp: CONTRAST }
+                )
+            {
                 if let Some((current, maximum)) = ddc.read(code) {
                     h.contrast_max = maximum;
                     let value = percent(current, maximum);
@@ -453,6 +537,8 @@ fn worker(receiver: Receiver<Request>, sender: Sender<Reply>) {
     let mut state: Option<Handles> = None;
     while let Ok(request) = receiver.recv() {
         let mut applied = None;
+        let mut level_written = None;
+        let mut slept = false;
         match request.work {
             Work::Probe(target, targets, brightness_vcp) => {
                 let started = Instant::now();
@@ -496,10 +582,15 @@ fn worker(receiver: Receiver<Request>, sender: Sender<Reply>) {
                             target.monitor.backend = BrightnessBackend::Ddc { vcp: code };
                             target.monitor.brightness = Some(percent(current, max));
                         }
-                        target.monitor.contrast = d.read(CONTRAST).map(|(current, maximum)| {
-                            contrast_max = maximum;
-                            percent(current, maximum)
-                        });
+                        if !matches!(
+                            target.monitor.backend,
+                            BrightnessBackend::Ddc { vcp: CONTRAST }
+                        ) {
+                            target.monitor.contrast = d.read(CONTRAST).map(|(current, maximum)| {
+                                contrast_max = maximum;
+                                percent(current, maximum)
+                            });
+                        }
                     }
                     ddc
                 };
@@ -622,15 +713,32 @@ fn worker(receiver: Receiver<Request>, sender: Sender<Reply>) {
                     }
                 }
             }
-            Work::Power(on) => {
+            work @ (Work::Power(_) | Work::Sleep(_)) => {
                 if let Some(h) = &mut state {
-                    match &h.ddc {
-                        Some(ddc) if ddc.set(0xd6, if on { 1 } else { 4 }) => {
-                            log(format!("DDC power {}", if on { "on" } else { "off" }));
-                            h.target.monitor.powered_off = !on;
-                            h.power_mode = if on { 1 } else { 4 };
+                    let values: &[u8] = match work {
+                        Work::Power(true) => &[1],
+                        Work::Power(false) => &[4],
+                        Work::Sleep(_) if h.target.monitor.powered_off => &[],
+                        Work::Sleep(5) => &[5],
+                        Work::Sleep(6) => &[4, 5],
+                        Work::Sleep(_) => &[4],
+                        _ => unreachable!(),
+                    };
+                    for &value in values {
+                        if h.ddc
+                            .as_ref()
+                            .is_some_and(|ddc| ddc.set(0xd6, u32::from(value)))
+                        {
+                            h.target.monitor.powered_off = value != 1;
+                            h.power_mode = value;
+                            if let Some((current, _)) = h.target.monitor.vcp_values.get_mut(&0xd6) {
+                                *current = u32::from(value);
+                            }
+                            slept = matches!(work, Work::Sleep(_));
+                            log(format!("DDC power set to {value}: {}", h.target.monitor.id));
+                        } else {
+                            log(format!("DDC power {value} failed: {}", h.target.monitor.id));
                         }
-                        _ => log(format!("DDC power failed: {}", h.target.monitor.id)),
                     }
                 }
             }
@@ -664,20 +772,21 @@ fn worker(receiver: Receiver<Request>, sender: Sender<Reply>) {
                     }
                 }
             }
-            Work::Write(level, percent) => {
+            Work::Write(level, write) => {
                 if let Some(h) = &mut state {
-                    h.slider = None;
+                    let percent = write.percent;
                     let started = Instant::now();
                     let written = write_level(h, level, percent);
+                    if written && level == Level::Brightness {
+                        h.slider = None;
+                    }
+                    level_written = write.issued.map(|issued| (level, issued));
                     log(format!(
                         "Write {level:?} = {percent}% {} in {} ms",
                         if written { "ok" } else { "FAILED" },
                         started.elapsed().as_millis()
                     ));
                     if !written {
-                        if level == Level::Brightness {
-                            h.target.monitor.brightness = None;
-                        }
                         log(format!(
                             "Hardware write failed: {} {level:?}",
                             h.target.monitor.id
@@ -693,6 +802,8 @@ fn worker(receiver: Receiver<Request>, sender: Sender<Reply>) {
                     operation: request.operation,
                     monitor: h.target.monitor.clone(),
                     applied,
+                    level_written,
+                    slept,
                 })
                 .is_err()
         {
@@ -728,7 +839,7 @@ fn coordinator(commands: Receiver<Command>, callback: Arc<dyn Fn(Event) + Send +
     let mut windows_off_at: Option<Instant> = None;
     let mut queued = std::collections::VecDeque::new();
     // Input tick seen when every display went dark, and since when.
-    let mut all_off_since: Option<(u32, Instant)> = None;
+    let mut all_off_since: Option<WakeOnInput> = None;
     loop {
         if windows_off_at.is_some_and(|at| Instant::now() >= at) {
             windows_off_at = None;
@@ -824,19 +935,31 @@ fn coordinator(commands: Receiver<Command>, callback: Arc<dyn Fn(Event) + Send +
                     log(format!("Brightness VCP override of {id}: {vcp:02X?}"));
                     set_brightness_vcp(&mut brightness_vcps, &mut slots, id, vcp);
                 }
-                Ok(Command::SetBrightness { id, percent }) => {
+                Ok(Command::SetBrightness {
+                    id,
+                    percent,
+                    issued,
+                }) => {
                     if let Some(s) = slots.get_mut(&id).filter(|s| s.active) {
-                        s.throttle.set(Level::Brightness, percent);
+                        s.throttle.set(Level::Brightness, percent, Some(issued));
                     }
                 }
-                Ok(Command::SetSdr { id, percent }) => {
+                Ok(Command::SetSdr {
+                    id,
+                    percent,
+                    issued,
+                }) => {
                     if let Some(s) = slots.get_mut(&id).filter(|s| s.active) {
-                        s.throttle.set(Level::Sdr, percent);
+                        s.throttle.set(Level::Sdr, percent, Some(issued));
                     }
                 }
-                Ok(Command::SetContrast { id, percent }) => {
+                Ok(Command::SetContrast {
+                    id,
+                    percent,
+                    issued,
+                }) => {
                     if let Some(s) = slots.get_mut(&id).filter(|s| s.active) {
-                        s.throttle.set(Level::Contrast, percent);
+                        s.throttle.set(Level::Contrast, percent, Some(issued));
                     }
                 }
                 Ok(Command::SetHdr { id, on }) => {
@@ -861,13 +984,13 @@ fn coordinator(commands: Receiver<Command>, callback: Arc<dyn Fn(Event) + Send +
                     for t in targets {
                         if let Some(s) = slots.get_mut(&t.id).filter(|s| s.active) {
                             if let Some(p) = t.brightness {
-                                s.throttle.set(Level::Brightness, p);
+                                s.throttle.set(Level::Brightness, p, None);
                             }
                             if let Some(p) = t.sdr {
-                                s.throttle.set(Level::Sdr, p);
+                                s.throttle.set(Level::Sdr, p, None);
                             }
                             if let Some(p) = t.contrast {
-                                s.throttle.set(Level::Contrast, p);
+                                s.throttle.set(Level::Contrast, p, None);
                             }
                         }
                     }
@@ -878,7 +1001,11 @@ fn coordinator(commands: Receiver<Command>, callback: Arc<dyn Fn(Event) + Send +
                         s.power = Some(on);
                     }
                 }
-                Ok(Command::TurnOff(mode)) => {
+                Ok(Command::TurnOff {
+                    mode,
+                    ddc_power_off,
+                    targets,
+                }) => {
                     log(format!("Turning displays off ({mode:?})"));
                     if mode == TurnOffMode::Windows {
                         events::turn_off();
@@ -889,8 +1016,14 @@ fn coordinator(commands: Receiver<Command>, callback: Arc<dyn Fn(Event) + Send +
                         windows_off_at = Some(Instant::now() + Duration::from_millis(333));
                     }
                     if matches!(mode, TurnOffMode::Ddc | TurnOffMode::Both) {
-                        for s in slots.values_mut().filter(|s| s.active) {
-                            s.power = Some(false);
+                        for id in targets {
+                            if let Some(slot) = slots
+                                .get_mut(&id)
+                                .filter(|s| s.active && !s.monitor.unresponsive)
+                            {
+                                slot.order_pending_writes();
+                                slot.ordered.push_back(Work::Sleep(ddc_power_off));
+                            }
                         }
                     }
                 }
@@ -912,6 +1045,12 @@ fn coordinator(commands: Receiver<Command>, callback: Arc<dyn Fn(Event) + Send +
             }
             slot.monitor = reply.monitor;
             slot.monitor.unresponsive = false;
+            if reply.slept {
+                slot.wake_on_input =
+                    Some(WakeOnInput::new(events::last_input_tick(), Instant::now()));
+            } else if !slot.monitor.powered_off {
+                slot.wake_on_input = None;
+            }
             if slot.refresh.is_none() {
                 slot.awaiting_probe = false;
             }
@@ -923,6 +1062,12 @@ fn coordinator(commands: Receiver<Command>, callback: Arc<dyn Fn(Event) + Send +
                         monitor: slot.monitor.clone(),
                         brightness,
                         contrast,
+                    });
+                } else if let Some((level, issued)) = reply.level_written {
+                    callback(Event::LevelWritten {
+                        level,
+                        issued,
+                        monitor: slot.monitor.clone(),
                     });
                 } else {
                     callback(Event::Updated(slot.monitor.clone()));
@@ -988,6 +1133,7 @@ fn coordinator(commands: Receiver<Command>, callback: Arc<dyn Fn(Event) + Send +
                                 capabilities: false,
                                 features: feature_codes.get(&target.monitor.id).cloned(),
                                 power: None,
+                                wake_on_input: None,
                                 hdr: None,
                                 input: None,
                                 read: false,
@@ -1018,33 +1164,13 @@ fn coordinator(commands: Receiver<Command>, callback: Arc<dyn Fn(Event) + Send +
                 }
             }
         }
-        // Safety net: with every display switched off there is nothing left
-        // to click, so the next input switches them all back on.
-        let all_off = slots.values().any(|s| s.active)
-            && slots
-                .values()
-                .filter(|s| s.active)
-                .all(|s| s.monitor.powered_off);
-        if all_off {
-            let tick = events::last_input_tick();
-            match all_off_since {
-                None => all_off_since = Some((tick, Instant::now())),
-                Some((seen, since))
-                    if tick != seen && since.elapsed() >= Duration::from_millis(1000) =>
-                {
-                    log("Input while every display is off; switching them back on");
-                    for s in slots.values_mut().filter(|s| s.active) {
-                        s.power = Some(true);
-                    }
-                    all_off_since = None;
-                }
-                Some((_, since)) if since.elapsed() < Duration::from_millis(1000) => {
-                    // Input during the grace period (releasing the click
-                    // that switched them off) does not count.
-                    all_off_since = Some((tick, since));
-                }
-                Some(_) => {}
-            }
+        if slots.values().any(|s| s.active && s.monitor.powered_off) {
+            wake_displays_on_input(
+                &mut slots,
+                &mut all_off_since,
+                events::last_input_tick(),
+                Instant::now(),
+            );
         } else {
             all_off_since = None;
         }
@@ -1058,7 +1184,10 @@ fn coordinator(commands: Receiver<Command>, callback: Arc<dyn Fn(Event) + Send +
             if !slot.active {
                 continue;
             }
-            let (work, timeout) = if let Some((target, targets)) = slot.refresh.take() {
+            let (work, timeout) = if slot.power == Some(true) {
+                slot.power = None;
+                (Work::Power(true), Duration::from_secs(3))
+            } else if let Some((target, targets)) = slot.refresh.take() {
                 slot.features = feature_codes.get(&slot.monitor.id).cloned();
                 (
                     Work::Probe(
@@ -1127,7 +1256,7 @@ fn coordinator(commands: Receiver<Command>, callback: Arc<dyn Fn(Event) + Send +
             && debounce.is_none()
             && windows_off_at.is_none()
             && snapshot.is_none()
-            && slots.values().all(Slot::idle);
+            && !slots.values().any(Slot::needs_fast_poll);
         if idle {
             match commands.recv_timeout(Duration::from_millis(250)) {
                 Ok(command) => queued.push_back(command),
@@ -1167,6 +1296,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn input_wakes_global_sleep_targets_with_other_displays_still_on() {
+        let start = Instant::now();
+        let mut sleeping = slot();
+        sleeping.monitor.powered_off = true;
+        sleeping.wake_on_input = Some(WakeOnInput::new(1, start));
+        let mut manually_off = slot();
+        manually_off.monitor.powered_off = true;
+        let mut slots = HashMap::from([
+            ("external".into(), sleeping),
+            ("internal".into(), slot()),
+            ("manual".into(), manually_off),
+        ]);
+        let mut all_off = None;
+        wake_displays_on_input(
+            &mut slots,
+            &mut all_off,
+            2,
+            start + Duration::from_millis(500),
+        );
+        wake_displays_on_input(&mut slots, &mut all_off, 2, start + Duration::from_secs(1));
+        assert_eq!(slots["external"].power, None);
+        wake_displays_on_input(&mut slots, &mut all_off, 3, start + Duration::from_secs(2));
+        assert_eq!(slots["external"].power, Some(true));
+        assert_eq!(slots["internal"].power, None);
+        assert_eq!(slots["manual"].power, None);
+    }
+
+    #[test]
     fn inventory_waits_for_capability_reply_but_not_for_a_timed_out_worker() {
         let mut display = slot();
         assert!(!display.inventory_ready());
@@ -1193,7 +1350,7 @@ mod tests {
     fn targeted_cancellation_preserves_external_actions_and_in_flight_calls() {
         let pending = || {
             let mut display = slot();
-            display.throttle.set(Level::Brightness, 80);
+            display.throttle.set(Level::Brightness, 80, None);
             display.ordered.push_back(Work::Input(0x12));
             display.power = Some(false);
             display.hdr = Some(true);
@@ -1212,7 +1369,7 @@ mod tests {
         assert!(internal.power.is_none() && internal.hdr.is_none() && internal.input.is_none());
         assert!(internal.busy.is_some());
         let external = &slots["external"];
-        assert_eq!(external.throttle.pending.get(&Level::Brightness), Some(&80));
+        assert_eq!(external.throttle.pending[&Level::Brightness].percent, 80);
         assert!(matches!(external.ordered.front(), Some(Work::Input(0x12))));
         assert_eq!(external.power, Some(false));
         assert_eq!(external.hdr, Some(true));
@@ -1222,8 +1379,9 @@ mod tests {
     fn action_dispatch_preserves_prior_slider_write_and_sequence_order() {
         use crate::actions::{Control, Operation, Write};
         let mut slot = slot();
-        slot.throttle.set(Level::Brightness, 30);
-        slot.throttle.set(Level::Brightness, 40);
+        slot.throttle.set(Level::Brightness, 30, None);
+        let issued = Instant::now();
+        slot.throttle.set(Level::Brightness, 40, Some(issued));
         let write = |operation| Write {
             calibration: Vec::new(),
             sdr_primary: true,
@@ -1239,7 +1397,7 @@ mod tests {
         assert!(slot.throttle.pending.is_empty());
         assert!(matches!(
             slot.ordered.pop_front(),
-            Some(Work::Write(Level::Brightness, 40))
+            Some(Work::Write(Level::Brightness, LevelWrite { percent: 40, issued: Some(when) })) if when == issued
         ));
         assert!(matches!(
             slot.ordered.pop_front(),
@@ -1353,6 +1511,7 @@ mod tests {
             capabilities: false,
             features: None,
             power: None,
+            wake_on_input: None,
             hdr: None,
             input: None,
             read: false,
@@ -1386,7 +1545,17 @@ mod tests {
             }),
             None
         );
-        assert_eq!(tried, [0x10, 0x13, 0x6b, 0x12]);
+        assert_eq!(tried, [0x10, 0x13, 0x6b]);
+        assert_eq!(
+            probe_brightness("unknown", None, |code| (code == CONTRAST)
+                .then_some((5, 10))),
+            None
+        );
+        assert_eq!(
+            probe_brightness("unknown", Some(CONTRAST), |code| (code == CONTRAST)
+                .then_some((5, 10))),
+            Some((CONTRAST, 5, 10))
+        );
         assert_eq!(
             probe_brightness("unknown", Some(0xe1), |_| Some((5, 10))),
             Some((0xe1, 5, 10))
@@ -1423,6 +1592,8 @@ mod tests {
         let mut healthy = slot();
         hung.busy = Some((1, start, Duration::from_secs(3)));
         healthy.busy = Some((2, start, Duration::from_secs(15)));
+        hung.throttle.set(Level::Brightness, 75, None);
+        assert!(hung.needs_fast_poll());
         assert!(!hung.expire(start + Duration::from_millis(2999)));
         assert!(hung.expire(start + Duration::from_secs(3)));
         assert!(hung.monitor.unresponsive);
@@ -1430,6 +1601,8 @@ mod tests {
         assert!(!hung.expire(start + Duration::from_secs(4)));
         assert!(!healthy.expire(start + Duration::from_secs(4)));
         assert!(!healthy.monitor.unresponsive);
+        assert!(!hung.needs_fast_poll());
+        assert!(healthy.needs_fast_poll());
         // The driver still owns an in-flight operation; timeout must not
         // pretend it completed or allow concurrent handle destruction.
         assert!(hung.busy.is_some());
@@ -1437,16 +1610,28 @@ mod tests {
     #[test]
     fn changing_throttle_preserves_pending_targets_and_does_not_starve_sdr() {
         let mut t = Throttle::default();
-        t.set(Level::Brightness, 1);
+        t.set(Level::Brightness, 1, None);
         assert_eq!(
             t.take(Duration::ZERO, Duration::ZERO),
-            Some((Level::Brightness, 1))
+            Some((
+                Level::Brightness,
+                LevelWrite {
+                    percent: 1,
+                    issued: None
+                }
+            ))
         );
-        t.set(Level::Brightness, 2);
-        t.set(Level::Sdr, 55);
+        t.set(Level::Brightness, 2, None);
+        t.set(Level::Sdr, 55, None);
         assert_eq!(
             t.take(Duration::from_millis(1), Duration::ZERO),
-            Some((Level::Sdr, 55))
+            Some((
+                Level::Sdr,
+                LevelWrite {
+                    percent: 55,
+                    issued: None
+                }
+            ))
         );
         assert_eq!(
             t.take(Duration::from_millis(1), Duration::from_secs(1)),
@@ -1454,29 +1639,53 @@ mod tests {
         );
         assert_eq!(
             t.take(Duration::from_millis(2), Duration::ZERO),
-            Some((Level::Brightness, 2))
+            Some((
+                Level::Brightness,
+                LevelWrite {
+                    percent: 2,
+                    issued: None
+                }
+            ))
         );
     }
     #[test]
     fn latest_wins_and_final_is_not_lost() {
         let mut t = Throttle::default();
         let interval = Duration::from_millis(100);
-        t.set(Level::Brightness, 10);
+        t.set(Level::Brightness, 10, None);
         assert_eq!(
             t.take(Duration::ZERO, interval),
-            Some((Level::Brightness, 10))
+            Some((
+                Level::Brightness,
+                LevelWrite {
+                    percent: 10,
+                    issued: None
+                }
+            ))
         );
-        t.set(Level::Brightness, 20);
-        t.set(Level::Brightness, 80);
-        t.set(Level::Sdr, 35);
+        t.set(Level::Brightness, 20, None);
+        t.set(Level::Brightness, 80, None);
+        t.set(Level::Sdr, 35, None);
         assert_eq!(
             t.take(Duration::from_millis(50), interval),
-            Some((Level::Sdr, 35))
+            Some((
+                Level::Sdr,
+                LevelWrite {
+                    percent: 35,
+                    issued: None
+                }
+            ))
         );
         assert_eq!(t.take(Duration::from_millis(99), interval), None);
         assert_eq!(
             t.take(Duration::from_millis(100), interval),
-            Some((Level::Brightness, 80))
+            Some((
+                Level::Brightness,
+                LevelWrite {
+                    percent: 80,
+                    issued: None
+                }
+            ))
         );
         assert_eq!(t.take(Duration::from_secs(1), interval), None);
     }

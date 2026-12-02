@@ -336,17 +336,12 @@ pub fn list_displays() -> Result<String> {
             let settings = crate::settings::Settings::default_path()
                 .ok()
                 .and_then(|path| std::fs::read_to_string(path).ok())
-                .and_then(|text| toml::from_str::<crate::settings::Settings>(&text).ok())
+                .and_then(|text| crate::settings::Settings::from_toml(&text).ok())
                 .unwrap_or_default();
-            monitors.sort_by_key(|monitor| {
-                (
-                    settings
-                        .order
-                        .iter()
-                        .position(|id| *id == monitor.id)
-                        .unwrap_or(usize::MAX),
-                    monitor.num,
-                )
+            monitors.sort_by(|left, right| {
+                settings
+                    .monitor_order_key(left)
+                    .cmp(&settings.monitor_order_key(right))
             });
             let mut position = 0usize;
             let rows: Vec<_> = monitors

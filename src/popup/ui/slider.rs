@@ -11,9 +11,10 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Bounds, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollDelta, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px, relative,
+    AnyElement, App, Bounds, FocusHandle, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollDelta,
+    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    relative,
 };
 
 use super::{fx, theme::Palette};
@@ -28,6 +29,12 @@ pub(crate) type HoverHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 /// Which slider (if any) owns the pointer. Shared by all sliders of a view.
 pub(crate) type DragState = Rc<RefCell<Option<SharedString>>>;
 
+#[derive(Clone)]
+pub(crate) struct SliderFocus {
+    pub(crate) handle: FocusHandle,
+    pub(crate) bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
 pub(crate) struct SliderSpec<'a> {
     pub(crate) id: SharedString,
     pub(crate) value: u8,
@@ -38,6 +45,7 @@ pub(crate) struct SliderSpec<'a> {
     pub(crate) hovered: bool,
     pub(crate) on_hover: HoverHandler,
     pub(crate) on_change: Handler,
+    pub(crate) focus: SliderFocus,
 }
 
 pub(crate) fn slider(spec: SliderSpec<'_>, fx: &mut fx::Fx) -> AnyElement {
@@ -51,6 +59,7 @@ pub(crate) fn slider(spec: SliderSpec<'_>, fx: &mut fx::Fx) -> AnyElement {
         hovered,
         on_hover,
         on_change,
+        focus,
     } = spec;
     let dragging = drag.borrow().as_ref() == Some(&id);
     // Follow the pointer exactly while dragging; glide for clicks, wheel and
@@ -78,7 +87,7 @@ pub(crate) fn slider(spec: SliderSpec<'_>, fx: &mut fx::Fx) -> AnyElement {
     } else {
         palette.text_tertiary
     };
-    let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+    let bounds = focus.bounds;
     let locate = move |x: Pixels, bounds: Bounds<Pixels>| {
         // The thumb's center travels inside the rail inset by its radius.
         let inset = THUMB / 2.0;
@@ -94,6 +103,8 @@ pub(crate) fn slider(spec: SliderSpec<'_>, fx: &mut fx::Fx) -> AnyElement {
     let down_change = Rc::clone(&on_change);
     let down_id = id.clone();
     let wheel_change = Rc::clone(&on_change);
+    let key_change = Rc::clone(&on_change);
+    let key_value = Cell::new(value);
     let move_id = id.clone();
 
     let mut element = div()
@@ -154,7 +165,26 @@ pub(crate) fn slider(spec: SliderSpec<'_>, fx: &mut fx::Fx) -> AnyElement {
     if !enabled {
         return element.opacity(0.6).into_any_element();
     }
+    let focus_border = palette.text_primary;
     element = element
+        .track_focus(&focus.handle)
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(gpui::rgba(0))
+        .focus(move |style| style.border_color(focus_border))
+        .on_key_down(move |event, window, cx| {
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            let value = key_value.get();
+            if let Some(next) = keyboard_level(&event.keystroke.key, value, step) {
+                cx.stop_propagation();
+                if next != value {
+                    key_value.set(next);
+                    key_change(next, window, cx);
+                }
+            }
+        })
         .on_hover(move |hovered: &bool, window, cx| on_hover(*hovered, window, cx))
         .child(
             canvas(
@@ -212,6 +242,32 @@ pub(crate) fn slider(spec: SliderSpec<'_>, fx: &mut fx::Fx) -> AnyElement {
             }
         });
     element.into_any_element()
+}
+
+fn keyboard_level(key: &str, value: u8, step: u8) -> Option<u8> {
+    match key {
+        "left" | "down" => Some(value.saturating_sub(step)),
+        "right" | "up" => Some(value.saturating_add(step).min(100)),
+        "home" => Some(0),
+        "end" => Some(100),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keyboard_level;
+
+    #[test]
+    fn arrow_keys_use_the_slider_step_and_home_end_reach_the_limits() {
+        assert_eq!(keyboard_level("left", 17, 5), Some(12));
+        assert_eq!(keyboard_level("down", 2, 5), Some(0));
+        assert_eq!(keyboard_level("up", 17, 5), Some(22));
+        assert_eq!(keyboard_level("right", 98, 5), Some(100));
+        assert_eq!(keyboard_level("home", 17, 5), Some(0));
+        assert_eq!(keyboard_level("end", 17, 5), Some(100));
+        assert_eq!(keyboard_level("tab", 17, 5), None);
+    }
 }
 
 /// Touchpad travel that counts as one wheel notch.
